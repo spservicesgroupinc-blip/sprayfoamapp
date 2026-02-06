@@ -1,167 +1,168 @@
 
-import { GOOGLE_SCRIPT_URL, API_CONFIG } from '../constants';
-import { CalculatorState, EstimateRecord, UserSession } from '../types';
+import { API_CONFIG } from '../constants';
+import { UserSession } from '../types';
 
 interface ApiResponse {
   status: 'success' | 'error';
   data?: any;
-  message?: string;
+  error?: string;
 }
 
 /**
- * Helper to check if API is configured
+ * Helper to get stored auth token
  */
-const isApiConfigured = () => {
-  if (API_CONFIG.PROVIDER === 'NEON') {
-      return !!API_CONFIG.NEON_URL;
-  }
-  return GOOGLE_SCRIPT_URL && !GOOGLE_SCRIPT_URL.includes('PLACEHOLDER');
+export const getAuthToken = (): string | null => {
+  return localStorage.getItem('auth_token');
 };
 
 /**
- * Helper for making robust fetch requests to GAS or Neon
+ * Helper to store auth token
+ */
+export const setAuthToken = (token: string): void => {
+  localStorage.setItem('auth_token', token);
+};
+
+/**
+ * Helper to clear auth token (logout)
+ */
+export const clearAuthToken = (): void => {
+  localStorage.removeItem('auth_token');
+};
+
+/**
+ * Helper for making fetch requests to new Supabase backend
  * Includes retry logic for cold starts
  */
-const apiRequest = async (payload: any, retries = 2): Promise<ApiResponse> => {
-    if (!isApiConfigured()) {
-        return { status: 'error', message: 'API Config Missing' };
-    }
-
-    // Determine Endpoint
-    const url = API_CONFIG.PROVIDER === 'NEON' ? API_CONFIG.NEON_URL : GOOGLE_SCRIPT_URL;
+const apiRequest = async (
+  endpoint: string,
+  method: 'GET' | 'POST' | 'PUT' | 'DELETE' = 'POST',
+  payload?: any,
+  retries = 2
+): Promise<ApiResponse> => {
+    const url = `${API_CONFIG.BACKEND_URL}${endpoint}`;
+    const token = getAuthToken();
 
     try {
         const response = await fetch(url, {
-            method: 'POST',
+            method,
             mode: 'cors',
             headers: {
-                // strict text/plain for GAS to avoid CORS preflight (OPTIONS)
-                // standard application/json for Neon/Node
-                "Content-Type": API_CONFIG.PROVIDER === 'NEON' ? "application/json" : "text/plain;charset=utf-8", 
+                'Content-Type': 'application/json',
+                ...(token && { 'Authorization': `Bearer ${token}` }),
             },
-            body: JSON.stringify(payload)
+            body: payload ? JSON.stringify(payload) : undefined,
         });
 
+        if (response.status === 401) {
+            // Unauthorized - clear token and redirect to login
+            clearAuthToken();
+            window.location.href = '/login';
+            return { status: 'error', error: 'Unauthorized' };
+        }
+
         if (!response.ok) {
-            throw new Error(`HTTP Error: ${response.status}`);
+            const error = await response.json().catch(() => ({ error: 'Unknown error' }));
+            throw new Error(error.error || `HTTP Error: ${response.status}`);
         }
 
         const result: ApiResponse = await response.json();
         return result;
     } catch (error: any) {
-        if (retries > 0) {
-            console.warn(`API Request Failed (${API_CONFIG.PROVIDER}), retrying... (${retries} left)`);
+        if (retries > 0 && response?.status === 503) {
+            console.warn(`API Request Failed (${method} ${endpoint}), retrying... (${retries} left)`);
             await new Promise(res => setTimeout(res, 1000)); // Wait 1s before retry
-            return apiRequest(payload, retries - 1);
+            return apiRequest(endpoint, method, payload, retries - 1);
         }
         console.error("API Request Failed:", error);
-        return { status: 'error', message: error.message || "Network request failed" };
+        return { status: 'error', error: error.message || "Network request failed" };
     }
-};
-
-/**
- * Fetches the full application state from Google Sheets
- */
-export const syncDown = async (spreadsheetId: string): Promise<Partial<CalculatorState> | null> => {
-  const result = await apiRequest({ action: 'SYNC_DOWN', payload: { spreadsheetId } });
-  
-  if (result.status === 'success') {
-    return result.data;
-  } else {
-    console.error("Sync Down Error:", result.message);
-    return null;
-  }
-};
-
-/**
- * Pushes the full application state to Google Sheets
- */
-export const syncUp = async (state: CalculatorState, spreadsheetId: string): Promise<boolean> => {
-  const result = await apiRequest({ action: 'SYNC_UP', payload: { state, spreadsheetId } });
-  return result.status === 'success';
-};
-
-/**
- * Marks job as paid and triggers P&L calculation on backend
- */
-export const markJobPaid = async (estimateId: string, spreadsheetId: string): Promise<{success: boolean, estimate?: EstimateRecord}> => {
-    const result = await apiRequest({ action: 'MARK_JOB_PAID', payload: { estimateId, spreadsheetId } });
-    return { success: result.status === 'success', estimate: result.data?.estimate };
-};
-
-/**
- * Creates a standalone Work Order Google Sheet
- */
-export const createWorkOrderSheet = async (estimateData: EstimateRecord, folderId: string | undefined, spreadsheetId: string): Promise<string | null> => {
-  const result = await apiRequest({ action: 'CREATE_WORK_ORDER', payload: { estimateData, folderId, spreadsheetId } });
-  if (result.status === 'success') return result.data.url;
-  console.error("Create WO Error:", result.message);
-  return null;
-};
-
-/**
- * Logs crew time to the Work Order Sheet
- */
-export const logCrewTime = async (workOrderUrl: string, startTime: string, endTime: string | null, user: string): Promise<boolean> => {
-    const result = await apiRequest({ action: 'LOG_TIME', payload: { workOrderUrl, startTime, endTime, user } });
-    return result.status === 'success';
-};
-
-/**
- * Marks job as complete and syncs inventory
- */
-export const completeJob = async (estimateId: string, actuals: any, spreadsheetId: string): Promise<boolean> => {
-    const result = await apiRequest({ action: 'COMPLETE_JOB', payload: { estimateId, actuals, spreadsheetId } });
-    return result.status === 'success';
-};
-
-/**
- * Deletes an estimate and potentially its associated files
- */
-export const deleteEstimate = async (estimateId: string, spreadsheetId: string): Promise<boolean> => {
-    const result = await apiRequest({ action: 'DELETE_ESTIMATE', payload: { estimateId, spreadsheetId } });
-    return result.status === 'success';
-};
-
-/**
- * Uploads a PDF to Google Drive
- */
-export const savePdfToDrive = async (fileName: string, base64Data: string, estimateId: string | undefined, spreadsheetId: string, folderId?: string) => {
-  const result = await apiRequest({ action: 'SAVE_PDF', payload: { fileName, base64Data, estimateId, spreadsheetId, folderId } });
-  return result.status === 'success' ? result.data.url : null;
 };
 
 /**
  * Authenticates user against backend
  */
-export const loginUser = async (username: string, password: string): Promise<UserSession | null> => {
-    const result = await apiRequest({ action: 'LOGIN', payload: { username, password } });
-    if (result.status === 'success') return result.data;
-    throw new Error(result.message || "Login failed");
+export const loginUser = async (email: string, password: string): Promise<UserSession | null> => {
+    const result = await apiRequest('/auth/login', 'POST', { email, password });
+    if (result.status === 'success' && result.data?.token) {
+        setAuthToken(result.data.token);
+        return {
+            companyId: result.data.user.companyId,
+            email: result.data.user.email,
+            companyName: result.data.user.companyName,
+            token: result.data.token,
+        };
+    }
+    throw new Error(result.error || "Login failed");
+};
+
+/**
+ * Creates a new company account
+ */
+export const signupUser = async (email: string, password: string, companyName: string): Promise<UserSession | null> => {
+    const result = await apiRequest('/auth/signup', 'POST', { email, password, companyName });
+    if (result.status === 'success' && result.data?.token) {
+        setAuthToken(result.data.token);
+        return {
+            companyId: result.data.company.id,
+            email: result.data.company.email,
+            companyName: result.data.company.companyName,
+            token: result.data.token,
+        };
+    }
+    throw new Error(result.error || "Signup failed");
 };
 
 /**
  * Authenticates crew member using PIN
  */
 export const loginCrew = async (username: string, pin: string): Promise<UserSession | null> => {
-    const result = await apiRequest({ action: 'CREW_LOGIN', payload: { username, pin } });
-    if (result.status === 'success') return result.data;
-    throw new Error(result.message || "Crew Login failed");
+    // TODO: Implement crew login with PIN
+    throw new Error("Crew login not yet implemented");
 };
 
-/**
- * Creates a new company account
- */
-export const signupUser = async (username: string, password: string, companyName: string): Promise<UserSession | null> => {
-    const result = await apiRequest({ action: 'SIGNUP', payload: { username, password, companyName } });
-    if (result.status === 'success') return result.data;
-    throw new Error(result.message || "Signup failed");
+// Deprecated - kept for backwards compatibility
+export const syncDown = async (): Promise<null> => {
+    console.warn("syncDown is deprecated - use individual endpoints instead");
+    return null;
 };
 
-/**
- * Submits lead for trial access
- */
+export const syncUp = async (): Promise<boolean> => {
+    console.warn("syncUp is deprecated - use individual endpoints instead");
+    return false;
+};
+
+export const markJobPaid = async (): Promise<{success: boolean}> => {
+    console.warn("markJobPaid is deprecated");
+    return { success: false };
+};
+
+export const createWorkOrderSheet = async (): Promise<string | null> => {
+    console.warn("createWorkOrderSheet is deprecated");
+    return null;
+};
+
+export const logCrewTime = async (): Promise<boolean> => {
+    console.warn("logCrewTime is deprecated");
+    return false;
+};
+
+export const completeJob = async (): Promise<boolean> => {
+    console.warn("completeJob is deprecated");
+    return false;
+};
+
+export const deleteEstimate = async (): Promise<boolean> => {
+    console.warn("deleteEstimate is deprecated");
+    return false;
+};
+
+export const savePdfToDrive = async (): Promise<string | null> => {
+    console.warn("savePdfToDrive is deprecated");
+    return null;
+};
+
 export const submitTrial = async (name: string, email: string, phone: string): Promise<boolean> => {
-    const result = await apiRequest({ action: 'SUBMIT_TRIAL', payload: { name, email, phone } });
-    return result.status === 'success';
+    // TODO: Implement trial submission
+    console.warn("submitTrial not yet implemented");
+    return false;
 };
